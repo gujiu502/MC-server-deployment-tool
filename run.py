@@ -1,761 +1,513 @@
-import sys
-import os
-import subprocess
+"""Minecraft server deployment and launch console."""
+from functools import partial
 import json
-import datetime
-import threading
-import requests
-from PyQt6.QtWidgets import (QApplication, QMainWindow, QTabWidget, QWidget, 
-                            QVBoxLayout, QHBoxLayout, QLabel, QPushButton, 
-                            QLineEdit, QComboBox, QTextEdit, QProgressBar,
-                            QFileDialog, QMessageBox, QFrame, QGridLayout,
-                            QGroupBox, QSpacerItem, QSizePolicy)
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer
-from PyQt6.QtGui import QFont, QIcon, QPalette, QColor
+from pathlib import Path
+import re
+import subprocess
+import sys
+from threading import Event
 
-CONFIG_FILE = "config.json"
-CACHE_FILE = "cache.json"
+from PyQt6.QtCore import Qt, QThread, QUrl, QTimer, pyqtSignal
+from PyQt6.QtGui import QDesktopServices, QIntValidator
+from PyQt6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout,
+    QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+    QStyle, QTabWidget, QVBoxLayout, QWidget,
+)
 
-class DownloadThread(QThread):
-    progress_updated = pyqtSignal(int)
-    log_message = pyqtSignal(str)
-    finished = pyqtSignal(bool, str)
-    
-    def __init__(self, mc_version, server_type, install_path, parent=None):
+import server_tasks as tasks
+
+CONFIG = Path("config.json")
+CACHE = Path("cache.json")
+ICONS = QStyle.StandardPixmap
+STYLE = """
+QWidget { background: #111A19; color: #EFF5EF; font-size: 14px; }
+QLabel[role="heading"] { font-size: 25px; font-weight: 700; }
+QLabel[role="muted"] { color: #C1D1CA; }
+QGroupBox { border: 1px solid #35504A; border-radius: 8px; margin-top: 11px; padding: 12px; }
+QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 5px; font-weight: bold; }
+QTabWidget::pane { border: 1px solid #35504A; top: -1px; }
+QTabBar::tab { background: #1C2A28; padding: 10px 18px; margin-right: 4px; }
+QTabBar::tab:selected { color: #82E0BC; border-bottom: 3px solid #82E0BC; }
+QPushButton { background: #21322F; border: 1px solid #4A6860; border-radius: 6px;
+              padding: 8px 13px; min-height: 22px; font-weight: bold; }
+QPushButton[primary="true"] { background: #82E0BC; color: #111A19; }
+QPushButton:hover { border: 1px solid #82E0BC; }
+QPushButton:focus, QLineEdit:focus, QComboBox:focus { border: 2px solid #A9FADF; }
+QPushButton:disabled { background: #253431; color: #9AADA6; border: 1px solid #334943; }
+QLineEdit, QComboBox, QPlainTextEdit { background: #162320; border: 1px solid #4A6860;
+                                     border-radius: 5px; padding: 6px; }
+QProgressBar { border: 1px solid #4A6860; text-align: center; }
+QProgressBar::chunk { background: #3C9072; }
+"""
+
+
+class Work(QThread):
+    status = pyqtSignal(str)
+    progress = pyqtSignal(int)
+    result = pyqtSignal(object, str)
+
+    def __init__(self, job, parent):
         super().__init__(parent)
-        self.mc_version = mc_version
-        self.server_type = server_type
-        self.install_path = install_path
-        
+        self.job = job
+
     def run(self):
         try:
-            if self.server_type == "forge":
-                # 获取Forge版本逻辑
-                response = requests.get("https://api.github.com/repos/gujiu502/minecraft_Forge_Servers_installer/contents/", timeout=10)
-                response.raise_for_status()
-                files = response.json()
-                forge_versions = [file['name'] for file in files if file['name'].startswith('forge-') and file['name'].endswith('-installer.jar')]
-                
-                forge_version = None
-                for version in forge_versions:
-                    if self.mc_version in version:
-                        forge_version = version
-                        break
-                
-                if not forge_version:
-                    self.finished.emit(False, "未找到匹配的 Forge 版本")
-                    return
-                
-                url = f"https://raw.githubusercontent.com/gujiu502/minecraft_Forge_Servers_installer/main/{forge_version}"
-                
-            elif self.server_type == "fabric":
-                fabric_loader_version = "0.16.10"
-                fabric_installer_version = "1.0.1"
-                url = f"https://meta.fabricmc.net/v2/versions/loader/{self.mc_version}/{fabric_loader_version}/{fabric_installer_version}/server/jar"
-            
-            self.log_message.emit(f"正在下载 {self.server_type} 服务器文件...")
-            file_path = os.path.join(self.install_path, f"{self.server_type}-installer.jar")
-            
-            response = requests.get(url, stream=True, timeout=30)
-            response.raise_for_status()
-            total_size = int(response.headers.get('content-length', 0))
-            downloaded_size = 0
-            
-            with open(file_path, "wb") as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
-                        downloaded_size += len(chunk)
-                        if total_size > 0:
-                            progress = int((downloaded_size / total_size) * 100)
-                            self.progress_updated.emit(progress)
-            
-            self.log_message.emit(f"{self.server_type} 安装程序下载完成")
-            self.finished.emit(True, file_path)
-            
-        except Exception as e:
-            self.finished.emit(False, str(e))
+            result = self.job(self.progress.emit, self.status.emit)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError, tasks.requests.RequestException) as error:
+            detail = getattr(error, "stderr", "") or str(error)
+            self.result.emit(None, detail[-1800:])
+        else:
+            self.result.emit(result, "")
 
-class ServerThread(QThread):
-    log_message = pyqtSignal(str)
-    server_stopped = pyqtSignal()
-    
-    def __init__(self, server_path, memory, server_type, parent=None):
+
+class ServerProcess(QThread):
+    line = pyqtSignal(str)
+    launched = pyqtSignal()
+    exited = pyqtSignal(str)
+
+    def __init__(self, path, memory, flavor, parent):
         super().__init__(parent)
-        self.server_path = server_path
-        self.memory = memory
-        self.server_type = server_type
+        self.path, self.memory, self.flavor = path, memory, flavor
+        self.stop_requested = Event()
         self.process = None
-        
-    def run(self):
-        try:
-            # 查找Java路径
-            java_paths = [
-                r"C:\Program Files\Java\jdk-11\bin\java.exe",
-                r"C:\Program Files\Java\jdk-17\bin\java.exe", 
-                r"C:\Program Files\Java\jdk-21\bin\java.exe",
-                "java"
-            ]
-            
-            java_path = None
-            for path in java_paths:
-                try:
-                    if path == "java":
-                        subprocess.run([path, "-version"], capture_output=True, check=True)
-                        java_path = path
-                        break
-                    elif os.path.exists(path):
-                        java_path = path
-                        break
-                except:
-                    continue
-            
-            if not java_path:
-                self.log_message.emit("❌ 未找到Java，请确保已安装Java")
-                return
-            
-            # 查找服务器jar文件
-            server_jar = None
-            if self.server_type == "fabric":
-                server_jar = "fabric-server-launch.jar"
-                if not os.path.exists(os.path.join(self.server_path, server_jar)):
-                    server_jar = "fabric-installer.jar"
-            elif self.server_type == "forge":
-                for file in os.listdir(self.server_path):
-                    if file.startswith("forge-") and file.endswith(".jar") and "installer" not in file:
-                        server_jar = file
-                        break
-                if not server_jar:
-                    server_jar = "server.jar"
-            
-            server_jar_path = os.path.join(self.server_path, server_jar)
-            if not os.path.exists(server_jar_path):
-                self.log_message.emit(f"❌ 未找到服务器文件: {server_jar}")
-                return
-            
-            self.log_message.emit(f"🚀 启动 {self.server_type} 服务器: {server_jar}")
-            
-            cmd = [java_path, f"-Xmx{self.memory}M", "-jar", server_jar, "nogui"]
-            
-            self.process = subprocess.Popen(
-                cmd,
-                cwd=self.server_path,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-                universal_newlines=True
-            )
-            
-            for line in iter(self.process.stdout.readline, ''):
-                if line:
-                    self.log_message.emit(line.strip())
-            
-            self.process.wait()
-            
-        except Exception as e:
-            self.log_message.emit(f"❌ 服务器启动失败: {e}")
-        finally:
-            self.server_stopped.emit()
-    
-    def stop_server(self):
-        if self.process and self.process.poll() is None:
-            try:
-                self.process.terminate()
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
 
-class ModernMinecraftGUI(QMainWindow):
+    def run(self):
+        message = "已停止"
+        try:
+            command = tasks.launch_command(self.path, self.memory, self.flavor)
+            if self.stop_requested.is_set():
+                return
+            with subprocess.Popen(command, cwd=self.path, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  text=True, errors="replace", bufsize=1) as process:
+                self.process = process
+                if self.stop_requested.is_set():
+                    self.send_stop()
+                else:
+                    self.launched.emit()
+                for line in process.stdout:
+                    self.line.emit(line.rstrip())
+                code = process.wait()
+                if code and not self.stop_requested.is_set():
+                    message = f"Java 进程退出（代码 {code}）"
+        except (OSError, ValueError) as error:
+            message = f"启动失败：{error}"
+        finally:
+            self.process = None
+            self.exited.emit(message)
+
+    def send_stop(self):
+        self.stop_requested.set()
+        process = self.process
+        if process and process.poll() is None:
+            try:
+                process.stdin.write("stop\n")
+                process.stdin.flush()
+            except OSError:
+                pass
+
+    def kill_if_running(self):
+        process = self.process
+        if process and process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+
+
+class ServerWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.server_thread = None
-        self.download_thread = None
-        self.init_ui()
-        self.load_config()
-        
-    def init_ui(self):
-        self.setWindowTitle("🎮 Minecraft 服务器管理器 - PyQt6版")
-        self.setGeometry(100, 100, 900, 700)
-        
-        # 设置样式
-        self.setStyleSheet("""
-            QMainWindow {
-                background-color: #2b2b2b;
-                color: #ffffff;
-            }
-            QTabWidget::pane {
-                border: 1px solid #555555;
-                background-color: #3c3c3c;
-            }
-            QTabBar::tab {
-                background-color: #555555;
-                color: #ffffff;
-                padding: 10px 20px;
-                margin-right: 2px;
-                border-top-left-radius: 5px;
-                border-top-right-radius: 5px;
-            }
-            QTabBar::tab:selected {
-                background-color: #0078d4;
-            }
-            QPushButton {
-                background-color: #0078d4;
-                color: white;
-                border: none;
-                padding: 10px 20px;
-                border-radius: 5px;
-                font-weight: bold;
-            }
-            QPushButton:hover {
-                background-color: #106ebe;
-            }
-            QPushButton:pressed {
-                background-color: #005a9e;
-            }
-            QPushButton:disabled {
-                background-color: #555555;
-                color: #888888;
-            }
-            QLineEdit, QComboBox {
-                background-color: #555555;
-                color: #ffffff;
-                border: 1px solid #777777;
-                padding: 8px;
-                border-radius: 3px;
-            }
-            QTextEdit {
-                background-color: #1e1e1e;
-                color: #ffffff;
-                border: 1px solid #555555;
-                border-radius: 5px;
-            }
-            QLabel {
-                color: #ffffff;
-            }
-            QGroupBox {
-                color: #ffffff;
-                border: 2px solid #555555;
-                border-radius: 5px;
-                margin-top: 10px;
-                padding-top: 10px;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                left: 10px;
-                padding: 0 5px 0 5px;
-            }
-            QProgressBar {
-                border: 1px solid #555555;
-                border-radius: 5px;
-                text-align: center;
-            }
-            QProgressBar::chunk {
-                background-color: #0078d4;
-                border-radius: 3px;
-            }
-        """)
-        
-        # 创建中央部件和标签页
-        central_widget = QWidget()
-        self.setCentralWidget(central_widget)
-        
-        layout = QVBoxLayout(central_widget)
-        
-        # 标题
-        title_label = QLabel("🎮 Minecraft 服务器管理器")
-        title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title_label.setFont(QFont("Arial", 20, QFont.Weight.Bold))
-        layout.addWidget(title_label)
-        
-        # 创建标签页
-        self.tab_widget = QTabWidget()
-        layout.addWidget(self.tab_widget)
-        
-        # 创建各个标签页
-        self.create_deploy_tab()
-        self.create_launcher_tab()
-        self.create_file_manager_tab()
-        
-    def create_deploy_tab(self):
-        """创建部署标签页"""
-        deploy_widget = QWidget()
-        layout = QVBoxLayout(deploy_widget)
-        
-        # 服务器配置组
-        config_group = QGroupBox("⚙️ 服务器配置")
-        config_layout = QGridLayout(config_group)
-        
-        # 服务器类型
-        config_layout.addWidget(QLabel("服务器类型:"), 0, 0)
-        self.server_type_combo = QComboBox()
-        self.server_type_combo.addItems(["forge", "fabric"])
-        config_layout.addWidget(self.server_type_combo, 0, 1)
-        
-        # Minecraft版本
-        config_layout.addWidget(QLabel("Minecraft 版本:"), 1, 0)
-        self.version_combo = QComboBox()
-        self.version_combo.addItems(self.get_minecraft_versions())
-        self.version_combo.setCurrentText("1.16.5")
-        config_layout.addWidget(self.version_combo, 1, 1)
-        
-        # 安装路径
-        config_layout.addWidget(QLabel("安装路径:"), 2, 0)
-        path_layout = QHBoxLayout()
-        self.install_path_edit = QLineEdit(os.getcwd())
-        path_layout.addWidget(self.install_path_edit)
-        browse_btn = QPushButton("📁 浏览")
-        browse_btn.clicked.connect(self.browse_install_path)
-        path_layout.addWidget(browse_btn)
-        config_layout.addLayout(path_layout, 2, 1)
-        
-        layout.addWidget(config_group)
-        
-        # 部署按钮
-        self.deploy_btn = QPushButton("🚀 开始部署服务器")
-        self.deploy_btn.setFont(QFont("Arial", 12, QFont.Weight.Bold))
-        self.deploy_btn.clicked.connect(self.deploy_server)
-        layout.addWidget(self.deploy_btn)
-        
-        # 进度条
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setVisible(False)
-        layout.addWidget(self.progress_bar)
-        
-        # 部署日志
-        log_group = QGroupBox("📋 部署日志")
-        log_layout = QVBoxLayout(log_group)
-        self.deploy_log = QTextEdit()
-        self.deploy_log.setMaximumHeight(200)
-        log_layout.addWidget(self.deploy_log)
-        layout.addWidget(log_group)
-        
-        self.tab_widget.addTab(deploy_widget, "🚀 服务器部署")
-        
-    def create_launcher_tab(self):
-        """创建启动器标签页"""
-        launcher_widget = QWidget()
-        layout = QVBoxLayout(launcher_widget)
-        
-        # 服务器设置组
-        settings_group = QGroupBox("🎮 服务器设置")
-        settings_layout = QGridLayout(settings_group)
-        
-        # 服务器路径
-        settings_layout.addWidget(QLabel("服务器路径:"), 0, 0)
-        path_layout = QHBoxLayout()
-        self.launcher_path_edit = QLineEdit(os.getcwd())
-        path_layout.addWidget(self.launcher_path_edit)
-        browse_launcher_btn = QPushButton("📁 浏览")
-        browse_launcher_btn.clicked.connect(self.browse_launcher_path)
-        path_layout.addWidget(browse_launcher_btn)
-        settings_layout.addLayout(path_layout, 0, 1)
-        
-        # 内存设置
-        settings_layout.addWidget(QLabel("内存 (MB):"), 1, 0)
-        self.memory_edit = QLineEdit("1024")
-        settings_layout.addWidget(self.memory_edit, 1, 1)
-        
-        # 端口设置
-        settings_layout.addWidget(QLabel("端口:"), 2, 0)
-        self.port_edit = QLineEdit("25565")
-        settings_layout.addWidget(self.port_edit, 2, 1)
-        
-        layout.addWidget(settings_group)
-        
-        # 控制按钮
-        control_layout = QHBoxLayout()
-        self.start_btn = QPushButton("▶️ 启动服务器")
-        self.start_btn.setStyleSheet("QPushButton { background-color: #28a745; } QPushButton:hover { background-color: #218838; }")
-        self.start_btn.clicked.connect(self.start_server)
-        control_layout.addWidget(self.start_btn)
-        
-        self.stop_btn = QPushButton("⏹️ 停止服务器")
-        self.stop_btn.setStyleSheet("QPushButton { background-color: #dc3545; } QPushButton:hover { background-color: #c82333; }")
-        self.stop_btn.clicked.connect(self.stop_server)
-        self.stop_btn.setEnabled(False)
-        control_layout.addWidget(self.stop_btn)
-        
-        layout.addLayout(control_layout)
-        
-        # 服务器状态
-        self.status_label = QLabel("🔴 服务器未运行")
-        self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.status_label.setFont(QFont("Arial", 12, QFont.Weight.Bold))
-        layout.addWidget(self.status_label)
-        
-        # 服务器日志
-        log_group = QGroupBox("📊 服务器日志")
-        log_layout = QVBoxLayout(log_group)
-        self.launcher_log = QTextEdit()
-        log_layout.addWidget(self.launcher_log)
-        layout.addWidget(log_group)
-        
-        self.tab_widget.addTab(launcher_widget, "🎮 服务器启动")
-        
-    def create_file_manager_tab(self):
-        """创建文件管理标签页"""
-        file_widget = QWidget()
-        layout = QVBoxLayout(file_widget)
-        
-        # 标题
-        title_label = QLabel("📁 快速文件管理")
-        title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title_label.setFont(QFont("Arial", 16, QFont.Weight.Bold))
-        layout.addWidget(title_label)
-        
-        # 文件夹按钮网格
-        buttons_layout = QGridLayout()
-        
-        # 模组文件夹
-        mods_btn = QPushButton("🧩 模组文件夹\n管理游戏模组")
-        mods_btn.setMinimumHeight(80)
-        mods_btn.clicked.connect(lambda: self.open_folder("mods"))
-        buttons_layout.addWidget(mods_btn, 0, 0)
-        
-        # 地图文件夹
-        world_btn = QPushButton("🌍 地图文件夹\n管理游戏世界")
-        world_btn.setMinimumHeight(80)
-        world_btn.clicked.connect(lambda: self.open_folder("world"))
-        buttons_layout.addWidget(world_btn, 0, 1)
-        
-        # 服务器文件夹
-        server_btn = QPushButton("🖥️ 服务器文件夹\n服务器核心文件")
-        server_btn.setMinimumHeight(80)
-        server_btn.clicked.connect(lambda: self.open_folder("server"))
-        buttons_layout.addWidget(server_btn, 1, 0)
-        
-        # 配置文件夹
-        config_btn = QPushButton("⚙️ 配置文件夹\n服务器配置文件")
-        config_btn.setMinimumHeight(80)
-        config_btn.clicked.connect(lambda: self.open_folder("config"))
-        buttons_layout.addWidget(config_btn, 1, 1)
-        
-        layout.addLayout(buttons_layout)
-        
-        # 模组管理
-        mod_group = QGroupBox("🔧 模组管理")
-        mod_layout = QVBoxLayout(mod_group)
-        
-        incompatible_btn = QPushButton("🚫 检查不兼容模组")
-        incompatible_btn.setStyleSheet("QPushButton { background-color: #fd7e14; } QPushButton:hover { background-color: #e8690b; }")
-        incompatible_btn.clicked.connect(self.check_incompatible_mods)
-        mod_layout.addWidget(incompatible_btn)
-        
-        layout.addWidget(mod_group)
-        
-        # 添加弹性空间
-        layout.addStretch()
-        
-        self.tab_widget.addTab(file_widget, "📁 文件管理")
-    
-    def get_minecraft_versions(self):
-        """获取Minecraft版本列表"""
+        self.setWindowTitle("Minecraft 服务器管理器")
+        self.setWindowIcon(self.style().standardIcon(ICONS.SP_ComputerIcon))
+        self.resize(940, 675)
+        self.setMinimumSize(650, 520)
+        self.deploy_work = self.version_work = self.server = None
+        self.closing_after_stop = False
+        central = QWidget()
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(21, 19, 21, 20)
+        self.heading(layout, "Minecraft 服务器管理器", "管理本机的 Forge 与 Fabric 服务端")
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs)
+        self.make_deploy()
+        self.make_launch()
+        self.make_files()
+        self.load()
+        self.apply_action_states()
+
+    def heading(self, layout, title, subtitle):
+        heading = QLabel(title)
+        heading.setProperty("role", "heading")
+        layout.addWidget(heading)
+        detail = QLabel(subtitle)
+        detail.setProperty("role", "muted")
+        detail.setWordWrap(True)
+        layout.addWidget(detail)
+
+    def tab(self, label, icon):
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(14, 14, 14, 14)
+        self.tabs.addTab(widget, self.style().standardIcon(icon), label)
+        return layout
+
+    def button(self, label, icon, slot, primary=False):
+        button = QPushButton(self.style().standardIcon(icon), label)
+        button.setProperty("primary", primary)
+        button.clicked.connect(slot)
+        return button
+
+    def group(self, title, layout):
+        box = QGroupBox(title)
+        form = QFormLayout(box)
+        layout.addWidget(box)
+        return form
+
+    def directory(self, title):
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        field = QLineEdit()
+        field.setAccessibleName(title)
+        layout.addWidget(field)
+        layout.addWidget(self.button("选择目录", ICONS.SP_DirOpenIcon, partial(self.choose_dir, field, title)))
+        return row, field
+
+    def choose_dir(self, field, title):
+        folder = QFileDialog.getExistingDirectory(self, title, field.text())
+        if folder:
+            field.setText(folder)
+
+    @staticmethod
+    def flavor():
+        picker = QComboBox()
+        picker.addItem("Forge", "forge")
+        picker.addItem("Fabric", "fabric")
+        return picker
+
+    @staticmethod
+    def log(layout, title):
+        log = QPlainTextEdit()
+        log.setReadOnly(True)
+        log.document().setMaximumBlockCount(1500)
+        log.setPlaceholderText(title)
+        log.setAccessibleName(title)
+        layout.addWidget(log, 1)
+        return log
+
+    @staticmethod
+    def split(layout):
+        split = QHBoxLayout()
+        split.setSpacing(14)
+        layout.addLayout(split, 1)
+        settings, output = QVBoxLayout(), QVBoxLayout()
+        split.addLayout(settings, 5)
+        split.addLayout(output, 6)
+        return settings, output
+
+    def make_deploy(self):
+        layout = self.tab("服务器部署", ICONS.SP_DriveHDIcon)
+        settings, output = self.split(layout)
+        form = self.group("部署设置", settings)
+        self.deploy_type = self.flavor()
+        form.addRow("服务器类型", self.deploy_type)
+        versions = QWidget()
+        row = QHBoxLayout(versions)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.version = QComboBox()
+        self.version.setEditable(True)
+        self.version.setAccessibleName("游戏版本")
+        row.addWidget(self.version, 1)
+        self.refresh_button = self.button("刷新版本", ICONS.SP_BrowserReload, self.refresh_versions)
+        row.addWidget(self.refresh_button)
+        form.addRow("游戏版本", versions)
+        folder, self.install = self.directory("安装目录")
+        form.addRow("安装目录", folder)
+        self.eula = QCheckBox("我已阅读并接受 Minecraft EULA")
+        self.eula.toggled.connect(self.apply_action_states)
+        link = QLabel(f'<a style="color:#A9FADF" href="{tasks.EULA}">阅读 EULA</a>')
+        link.setOpenExternalLinks(True)
+        link.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse | Qt.TextInteractionFlag.LinksAccessibleByKeyboard)
+        form.addRow(self.eula, link)
+        self.deploy_button = self.button("开始部署", ICONS.SP_MediaPlay, self.start_deploy, True)
+        settings.addWidget(self.deploy_button)
+        settings.addStretch()
+        self.progress = QProgressBar()
+        self.progress.hide()
+        output.addWidget(QLabel("部署日志"))
+        self.deploy_log = self.log(output, "部署日志")
+        output.addWidget(self.progress)
+        self.deploy_status = QLabel("等待部署")
+        output.addWidget(self.deploy_status)
+
+    def make_launch(self):
+        layout = self.tab("服务器启动", ICONS.SP_MediaPlay)
+        settings, output = self.split(layout)
+        form = self.group("启动设置", settings)
+        folder, self.launch = self.directory("服务器目录")
+        form.addRow("服务器目录", folder)
+        self.launch_type = self.flavor()
+        form.addRow("服务器类型", self.launch_type)
+        self.memory = QLineEdit("2048")
+        self.memory.setValidator(QIntValidator(512, 262144, self.memory))
+        form.addRow("最大内存（MiB）", self.memory)
+        row = QHBoxLayout()
+        self.start_button = self.button("启动服务器", ICONS.SP_MediaPlay, self.start_server, True)
+        self.stop_button = self.button("停止服务器", ICONS.SP_MediaStop, self.stop_server)
+        row.addWidget(self.start_button)
+        row.addWidget(self.stop_button)
+        settings.addLayout(row)
+        settings.addStretch()
+        self.launch_status = QLabel("未启动")
+        output.addWidget(self.launch_status)
+        self.launch_log = self.log(output, "服务器日志")
+
+    def make_files(self):
+        layout = self.tab("文件管理", ICONS.SP_DirIcon)
+        folders = QGridLayout()
+        folders.setSpacing(12)
+        layout.addLayout(folders)
+        for index, (label, subfolder, hint) in enumerate((
+            ("打开模组目录", "mods", "mods · 已安装的模组"),
+            ("打开世界目录", "world", "world · 默认世界存档"),
+            ("打开服务器目录", "", "启动页面所选的服务器目录"),
+            ("打开配置目录", "config", "config · 服务端配置"),
+        )):
+            card = QGroupBox(hint)
+            content = QVBoxLayout(card)
+            content.addWidget(self.button(label, ICONS.SP_DirOpenIcon, partial(self.open_dir, subfolder)))
+            folders.addWidget(card, index // 2, index % 2)
+        self.scan_button = self.button("检查 OptiFine 模组", ICONS.SP_FileDialogContentsView, self.scan_mods)
+        layout.addWidget(self.scan_button)
+        self.file_log = self.log(layout, "文件管理日志")
+
+    def apply_action_states(self):
+        self.deploy_button.setEnabled(self.eula.isChecked() and self.deploy_work is None)
+        self.refresh_button.setEnabled(self.version_work is None and self.deploy_work is None)
+        self.deploy_type.setEnabled(self.deploy_work is None)
+        self.version.setEnabled(self.deploy_work is None)
+        self.eula.setEnabled(self.deploy_work is None)
+        self.start_button.setEnabled(self.server is None)
+        self.stop_button.setEnabled(self.server is not None and not self.server.stop_requested.is_set())
+
+    def load(self):
+        self.install.setText(str(Path.cwd()))
+        self.launch.setText(str(Path.cwd()))
+        versions = list(tasks.OFFLINE_VERSIONS)
         try:
-            if os.path.exists(CACHE_FILE):
-                with open(CACHE_FILE, "r", encoding='utf-8') as f:
-                    cache = json.load(f)
-                    if "minecraft_versions" in cache:
-                        return cache["minecraft_versions"]
-            
-            response = requests.get("https://launchermeta.mojang.com/mc/game/version_manifest.json", timeout=10)
-            response.raise_for_status()
-            versions = response.json().get("versions", [])
-            mc_versions = [version["id"] for version in versions if version["type"] == "release"]
-            
-            # 保存到缓存
-            cache = {"minecraft_versions": mc_versions}
-            with open(CACHE_FILE, "w", encoding='utf-8') as f:
-                json.dump(cache, f, ensure_ascii=False, indent=2)
-            
-            return mc_versions
-        except:
-            return ["1.21.4", "1.21.3", "1.21.2", "1.21.1", "1.21", "1.20.6", "1.20.5", "1.20.4", "1.20.3", "1.20.2", "1.20.1", "1.20", "1.19.4", "1.19.3", "1.19.2", "1.19.1", "1.19", "1.18.2", "1.18.1", "1.18", "1.17.1", "1.17", "1.16.5"]
-    
-    def load_config(self):
-        """加载配置"""
-        if os.path.exists(CONFIG_FILE):
-            try:
-                with open(CONFIG_FILE, "r", encoding='utf-8') as f:
-                    config = json.load(f)
-                    self.install_path_edit.setText(config.get("install_path", os.getcwd()))
-                    self.launcher_path_edit.setText(config.get("launcher_path", os.getcwd()))
-            except Exception as e:
-                self.log_message(f"加载配置失败: {e}")
-    
-    def save_config(self):
-        """保存配置"""
-        config = {
-            "install_path": self.install_path_edit.text(),
-            "launcher_path": self.launcher_path_edit.text()
-        }
+            cached = json.loads(CACHE.read_text(encoding="utf-8")).get("minecraft_versions")
+            if isinstance(cached, list) and all(isinstance(value, str) for value in cached):
+                versions = cached or versions
+        except FileNotFoundError:
+            pass
+        except (OSError, TypeError, ValueError, AttributeError) as error:
+            self.deploy_log.appendPlainText(f"无法读取版本缓存：{error}")
+        self.version.addItems(versions)
         try:
-            with open(CONFIG_FILE, "w", encoding='utf-8') as f:
-                json.dump(config, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            self.log_message(f"保存配置失败: {e}")
-    
-    def log_message(self, message, is_launcher=False):
-        """记录日志消息"""
-        timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        formatted_message = f"[{timestamp}] {message}"
-        
-        if is_launcher:
-            self.launcher_log.append(formatted_message)
-        else:
-            self.deploy_log.append(formatted_message)
-        
-        print(formatted_message)
-    
-    def browse_install_path(self):
-        """浏览安装路径"""
-        path = QFileDialog.getExistingDirectory(self, "选择安装路径")
-        if path:
-            self.install_path_edit.setText(path)
-    
-    def browse_launcher_path(self):
-        """浏览启动器路径"""
-        path = QFileDialog.getExistingDirectory(self, "选择服务器路径")
-        if path:
-            self.launcher_path_edit.setText(path)
-    
-    def open_folder(self, folder_type):
-        """打开文件夹"""
-        try:
-            base_path = self.launcher_path_edit.text()
-            
-            folder_mapping = {
-                "mods": "mods",
-                "world": "world", 
-                "server": self.install_path_edit.text(),
-                "config": "config"
-            }
-            
-            if folder_type == "server":
-                folder_path = folder_mapping[folder_type]
-            else:
-                folder_path = os.path.join(base_path, folder_mapping[folder_type])
-            
-            if not os.path.exists(folder_path) and folder_type != "server":
-                os.makedirs(folder_path)
-                self.log_message(f"创建文件夹: {folder_path}")
-            
-            os.startfile(folder_path)
-            self.log_message(f"打开文件夹: {folder_path}")
-            
-        except Exception as e:
-            self.log_message(f"打开文件夹失败: {e}")
-            QMessageBox.critical(self, "错误", f"打开文件夹失败: {e}")
-    
-    def check_incompatible_mods(self):
-        """检查不兼容模组"""
-        try:
-            server_path = self.launcher_path_edit.text()
-            self.move_incompatible_mods(server_path)
-            QMessageBox.information(self, "完成", "不兼容模组检查完成！")
-        except Exception as e:
-            QMessageBox.critical(self, "错误", f"检查失败: {e}")
-    
-    def move_incompatible_mods(self, server_path):
-        """移动不兼容的模组"""
-        try:
-            mods_folder = os.path.join(server_path, "mods")
-            incompatible_folder = os.path.join(server_path, "incompatible_mods")
-            
-            if not os.path.exists(mods_folder):
-                return
-            
-            if not os.path.exists(incompatible_folder):
-                os.makedirs(incompatible_folder)
-            
-            # 已知不兼容的模组列表
-            incompatible_mods = ["OptiFine", "optifine", "Optifine"]
-            moved_count = 0
-            
-            for mod_file in os.listdir(mods_folder):
-                if not mod_file.endswith(".jar"):
-                    continue
-                    
-                if any(incompatible in mod_file for incompatible in incompatible_mods):
-                    src_path = os.path.join(mods_folder, mod_file)
-                    dst_path = os.path.join(incompatible_folder, mod_file)
-                    
-                    if os.path.exists(dst_path):
-                        os.remove(dst_path)
-                    
-                    os.rename(src_path, dst_path)
-                    self.log_message(f"已移动不兼容的模组: {mod_file}")
-                    moved_count += 1
-            
-            if moved_count == 0:
-                self.log_message("未发现不兼容模组")
-                    
-        except Exception as e:
-            self.log_message(f"移动不兼容模组失败: {e}")
-    
-    def deploy_server(self):
-        """部署服务器"""
-        if self.download_thread and self.download_thread.isRunning():
+            config = json.loads(CONFIG.read_text(encoding="utf-8"))
+            for field, key in ((self.install, "install_path"), (self.launch, "launcher_path"), (self.memory, "memory")):
+                value = config.get(key)
+                if isinstance(value, (str, int)):
+                    field.setText(str(value))
+            for field, key in ((self.deploy_type, "deploy_type"), (self.launch_type, "launch_type")):
+                index = field.findData(config.get(key))
+                if index >= 0:
+                    field.setCurrentIndex(index)
+        except FileNotFoundError:
+            pass
+        except (OSError, TypeError, ValueError, AttributeError) as error:
+            self.deploy_log.appendPlainText(f"无法读取设置：{error}")
+
+    def refresh_versions(self):
+        work = Work(lambda progress, message: tasks.get_versions(), self)
+        self.version_work = work
+        work.result.connect(self.set_versions)
+        work.finished.connect(self.version_refresh_finished)
+        self.deploy_status.setText("正在刷新版本…")
+        self.apply_action_states()
+        work.start()
+
+    def set_versions(self, versions, error):
+        if error or not versions:
+            self.deploy_status.setText("刷新失败 · 可继续使用缓存版本")
+            self.deploy_log.appendPlainText(error or "未返回可用版本")
             return
-        
-        mc_version = self.version_combo.currentText()
-        server_type = self.server_type_combo.currentText()
-        install_path = self.install_path_edit.text()
-        
-        if not os.path.isdir(install_path):
-            QMessageBox.critical(self, "错误", "安装路径无效")
-            return
-        
-        self.deploy_btn.setEnabled(False)
-        self.deploy_btn.setText("⏳ 部署中...")
-        self.progress_bar.setVisible(True)
-        self.progress_bar.setValue(0)
-        
-        self.log_message("🚀 开始部署服务器...")
-        
-        # 创建下载线程
-        self.download_thread = DownloadThread(mc_version, server_type, install_path)
-        self.download_thread.progress_updated.connect(self.progress_bar.setValue)
-        self.download_thread.log_message.connect(self.log_message)
-        self.download_thread.finished.connect(self.on_download_finished)
-        self.download_thread.start()
-    
-    def on_download_finished(self, success, result):
-        """下载完成处理"""
-        if success:
-            self.log_message("✅ 下载完成，开始安装...")
-            self.setup_server(result)
-        else:
-            self.log_message(f"❌ 下载失败: {result}")
-        
-        self.deploy_btn.setEnabled(True)
-        self.deploy_btn.setText("🚀 开始部署服务器")
-        self.progress_bar.setVisible(False)
-    
-    def setup_server(self, installer_path):
-        """安装服务器"""
+        current = self.version.currentText()
+        self.version.clear()
+        self.version.addItems(versions)
+        if current:
+            self.version.setEditText(current)
+        self.deploy_status.setText("版本列表已更新")
         try:
-            server_type = self.server_type_combo.currentText()
-            mc_version = self.version_combo.currentText()
-            install_path = os.path.dirname(installer_path)
-            
-            self.log_message(f"正在安装 {server_type} 服务器...")
-            
-            # 查找Java路径
-            java_paths = [
-                r"C:\Program Files\Java\jdk-11\bin\java.exe",
-                r"C:\Program Files\Java\jdk-17\bin\java.exe",
-                r"C:\Program Files\Java\jdk-21\bin\java.exe",
-                "java"
-            ]
-            
-            java_path = None
-            for path in java_paths:
-                try:
-                    if path == "java":
-                        subprocess.run([path, "-version"], capture_output=True, check=True)
-                        java_path = path
-                        break
-                    elif os.path.exists(path):
-                        java_path = path
-                        break
-                except:
-                    continue
-            
-            if not java_path:
-                self.log_message("❌ 未找到Java，请确保已安装Java")
-                return
-            
-            if server_type == "forge":
-                cmd = [java_path, "-jar", installer_path, "--installServer"]
-            elif server_type == "fabric":
-                cmd = [java_path, "-jar", installer_path, "server", mc_version]
-            
-            result = subprocess.run(cmd, cwd=install_path, capture_output=True, text=True)
-            
-            if result.returncode == 0:
-                self.log_message(f"✅ {server_type} 安装完成")
-                
-                # 生成eula.txt文件
-                eula_file_path = os.path.join(install_path, "eula.txt")
-                with open(eula_file_path, "w") as eula_file:
-                    eula_file.write("eula=true\n")
-                self.log_message("✅ 已生成 eula.txt 文件并同意 EULA")
-                self.log_message("🎉 部署完成！")
-            else:
-                self.log_message(f"❌ 安装失败: {result.stderr}")
-                
-        except Exception as e:
-            self.log_message(f"❌ 安装失败: {e}")
-    
+            tasks.save_json(CACHE, {"minecraft_versions": versions})
+        except OSError as error:
+            self.deploy_log.appendPlainText(f"无法保存版本缓存：{error}")
+
+    def version_refresh_finished(self):
+        self.version_work.deleteLater()
+        self.version_work = None
+        self.apply_action_states()
+
+    def alert(self, title, error):
+        QMessageBox.warning(self, title, str(error))
+
+    def start_deploy(self):
+        if self.deploy_work is not None or not self.eula.isChecked():
+            return
+        version = self.version.currentText().strip()
+        if not re.fullmatch(r"[0-9][0-9A-Za-z._-]{0,31}", version):
+            self.alert("版本无效", "请输入有效的 Minecraft 版本号。")
+            return
+        try:
+            path = tasks.existing_dir(self.install.text())
+            if any(path.iterdir()):
+                raise ValueError("请选择一个空目录。")
+        except (OSError, ValueError) as error:
+            self.alert("目录无效", error)
+            return
+        flavor = self.deploy_type.currentData()
+        self.deploy_work = Work(lambda progress, message:
+                                tasks.deploy(version, flavor, path, progress, message, True), self)
+        self.deploy_work.progress.connect(self.progress.setValue)
+        self.deploy_work.status.connect(self.deploy_log.appendPlainText)
+        self.deploy_work.result.connect(partial(self.deploy_done, path, flavor))
+        self.deploy_work.finished.connect(self.deploy_finished)
+        self.deploy_status.setText("正在下载并安装…")
+        self.progress.setValue(0)
+        self.progress.show()
+        self.apply_action_states()
+        self.deploy_work.start()
+
+    def deploy_done(self, path, flavor, result, error):
+        if error:
+            self.deploy_status.setText("部署失败 · 查看部署日志")
+            self.deploy_log.appendPlainText(error)
+        else:
+            self.deploy_status.setText("部署完成")
+            self.deploy_log.appendPlainText(f"服务端文件已保存：{path}")
+            self.launch.setText(str(path))
+            self.launch_type.setCurrentIndex(self.launch_type.findData(flavor))
+
+    def deploy_finished(self):
+        self.deploy_work.deleteLater()
+        self.deploy_work = None
+        self.progress.hide()
+        self.apply_action_states()
+
     def start_server(self):
-        """启动服务器"""
-        if self.server_thread and self.server_thread.isRunning():
+        if self.server is not None:
             return
-        
-        server_path = self.launcher_path_edit.text()
-        memory = self.memory_edit.text()
-        server_type = self.server_type_combo.currentText()
-        
-        if not os.path.isdir(server_path):
-            QMessageBox.critical(self, "错误", "服务器路径无效")
+        try:
+            path = tasks.existing_dir(self.launch.text())
+            if not self.memory.hasAcceptableInput():
+                raise ValueError("最大内存须为 512 至 262144 MiB。")
+        except (OSError, ValueError) as error:
+            self.alert("启动设置无效", error)
             return
-        
-        self.start_btn.setEnabled(False)
-        self.stop_btn.setEnabled(True)
-        self.status_label.setText("🟡 服务器启动中...")
-        
-        # 移动不兼容模组
-        self.move_incompatible_mods(server_path)
-        
-        # 创建服务器线程
-        self.server_thread = ServerThread(server_path, memory, server_type)
-        self.server_thread.log_message.connect(lambda msg: self.log_message(msg, True))
-        self.server_thread.server_stopped.connect(self.on_server_stopped)
-        self.server_thread.start()
-        
-        self.status_label.setText("🟢 服务器运行中")
-        self.log_message("✅ 服务器启动成功", True)
-    
+        self.server = ServerProcess(path, int(self.memory.text()), self.launch_type.currentData(), self)
+        self.server.line.connect(self.launch_log.appendPlainText)
+        self.server.launched.connect(self.server_launched)
+        self.server.exited.connect(self.server_exited)
+        self.server.finished.connect(self.server_finished)
+        self.launch_status.setText("正在启动 Java…")
+        self.apply_action_states()
+        self.server.start()
+
+    def server_launched(self):
+        if not self.server.stop_requested.is_set():
+            self.launch_status.setText("Java 进程已启动 · 就绪状态请看日志")
+
     def stop_server(self):
-        """停止服务器"""
-        if self.server_thread and self.server_thread.isRunning():
-            self.status_label.setText("🟡 服务器停止中...")
-            self.server_thread.stop_server()
-    
-    def on_server_stopped(self):
-        """服务器停止处理"""
-        self.start_btn.setEnabled(True)
-        self.stop_btn.setEnabled(False)
-        self.status_label.setText("🔴 服务器未运行")
-        self.log_message("🔴 服务器已停止", True)
-    
+        if self.server is None or self.server.stop_requested.is_set():
+            return
+        self.launch_status.setText("正在停止服务器…")
+        self.server.send_stop()
+        QTimer.singleShot(12000, self.server.kill_if_running)
+        self.apply_action_states()
+
+    def server_exited(self, message):
+        self.launch_status.setText(message)
+        self.launch_log.appendPlainText(message)
+
+    def server_finished(self):
+        self.server.deleteLater()
+        self.server = None
+        self.apply_action_states()
+        if self.closing_after_stop:
+            self.close()
+
+    def open_dir(self, subfolder):
+        try:
+            base = tasks.existing_dir(self.launch.text())
+            dest = base / subfolder
+            if not dest.is_dir():
+                raise FileNotFoundError(f"目录尚未创建：{dest}")
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(dest))):
+                raise OSError("系统未能打开文件夹。")
+            self.file_log.appendPlainText(f"已打开：{dest}")
+        except (OSError, ValueError) as error:
+            self.alert("无法打开目录", error)
+
+    def scan_mods(self):
+        try:
+            base = tasks.existing_dir(self.launch.text())
+            matches = tasks.inspect_optifine(base)
+            if not matches:
+                QMessageBox.information(self, "模组检查完成", "没有发现名称含 OptiFine 的 JAR。")
+                return
+            prompt = "\n".join(p.name for p in matches[:15])
+            if len(matches) > 15:
+                prompt += f"\n另有 {len(matches) - 15} 项。"
+            question = QMessageBox(QMessageBox.Icon.Warning, "发现可能不兼容的模组",
+                                   f"把这些文件移到 incompatible_mods？\n\n{prompt}", parent=self)
+            move = question.addButton("移到隔离文件夹", QMessageBox.ButtonRole.AcceptRole)
+            cancel = question.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            question.setDefaultButton(cancel)
+            question.exec()
+            if question.clickedButton() == move:
+                moved, conflicts = tasks.quarantine(base, matches)
+                self.file_log.appendPlainText(f"已移动 {len(moved)} 项，保留 {len(conflicts)} 个同名文件。")
+                if conflicts:
+                    self.file_log.appendPlainText("请手动检查同名文件：" + "、".join(conflicts))
+        except (OSError, ValueError) as error:
+            self.alert("模组检查失败", error)
+
     def closeEvent(self, event):
-        """关闭事件处理"""
-        # 停止服务器
-        if self.server_thread and self.server_thread.isRunning():
-            self.server_thread.stop_server()
-            self.server_thread.wait(3000)  # 等待3秒
-        
-        # 保存配置
-        self.save_config()
-        
+        if self.deploy_work is not None or self.version_work is not None:
+            self.alert("任务执行中", "请等待当前任务完成后退出。")
+            event.ignore()
+            return
+        if self.server is not None:
+            choice = QMessageBox.question(self, "停止服务器并退出", "是否停止服务器并退出？",
+                                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                                          QMessageBox.StandardButton.Cancel)
+            if choice == QMessageBox.StandardButton.Yes:
+                self.closing_after_stop = True
+                self.stop_server()
+            event.ignore()
+            return
+        try:
+            tasks.save_json(CONFIG, {"install_path": self.install.text(), "launcher_path": self.launch.text(),
+                                     "deploy_type": self.deploy_type.currentData(), "launch_type": self.launch_type.currentData(),
+                                     "memory": self.memory.text()})
+        except OSError as error:
+            self.alert("设置保存失败", error)
         event.accept()
+
 
 def main():
     app = QApplication(sys.argv)
-    
-    # 设置应用程序属性
     app.setApplicationName("Minecraft 服务器管理器")
-    app.setApplicationVersion("2.0")
-    
-    # 设置暗色主题
-    app.setStyle('Fusion')
-    
-    window = ModernMinecraftGUI()
+    app.setApplicationVersion("2.1")
+    app.setStyle("Fusion")
+    app.setStyleSheet(STYLE)
+    window = ServerWindow()
     window.show()
-    
-    sys.exit(app.exec())
+    return app.exec()
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
